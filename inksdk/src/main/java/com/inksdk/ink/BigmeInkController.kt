@@ -55,9 +55,14 @@ class BigmeInkController : InkController {
     /** Daemon consumes input events once connected (similar to Onyx TouchHelper). */
     override val consumesMotionEvents: Boolean get() = isActive
 
+    /** Android 11 XRZ commits its duplicate canvas directly to the panel. */
+    override val defersHostCommitAfterStroke: Boolean
+        get() = isActive && legacyBridge != null
+
     private var client: Any? = null
     private var clientClass: Class<*>? = null
     private var attachedView: SurfaceView? = null
+    private var legacyBridge: LegacyXrzBridge? = null
     // Re-entrance guard — bindView() synchronously fires surfaceCreated, which
     // can re-enter attach(). Without this guard we'd build a second client.
     private var attaching: Boolean = false
@@ -79,7 +84,20 @@ class BigmeInkController : InkController {
         if (!isBigmeDevice()) return false
         attaching = true
         return try {
+            if (!isClassAvailable(HANDWRITTEN_CLIENT) && isClassAvailable(LEGACY_HANDWRITTEN)) {
+                val bridge = LegacyXrzBridge().apply {
+                    setStrokeStyle(pendingWidth, pendingColor)
+                }
+                if (!bridge.attach(view, limit, callback, strokeIndex)) return false
+                legacyBridge = bridge
+                attachedView = view
+                isActive = true
+                Log.i(TAG, "controller attached successfully — legacy XRZ daemon engaged on $view (limit=$limit)")
+                return true
+            }
+
             val cls = Class.forName(HANDWRITTEN_CLIENT)
+            Log.i(TAG, "HandwrittenClient class found: ${cls.name}")
             // Resolve hot-path methods once so the binder-thread input handler
             // doesn't pay for a Class.getMethod() lookup on the first stroke
             // (subsequent calls hit ART's reflection cache, but the first does
@@ -90,7 +108,8 @@ class BigmeInkController : InkController {
             )
             val c = cls.getConstructor(android.content.Context::class.java).newInstance(view.context)
 
-            cls.getMethod("bindView", android.view.View::class.java).invoke(c, view)
+            val bindResult = cls.getMethod("bindView", android.view.View::class.java).invoke(c, view)
+            Log.i(TAG, "HandwrittenClient view binding succeeded: result=$bindResult")
 
             val listenerCls = Class.forName(INPUT_LISTENER)
             val listener = Proxy.newProxyInstance(
@@ -108,6 +127,7 @@ class BigmeInkController : InkController {
                 ),
             )
             cls.getMethod("registerInputListener", listenerCls).invoke(c, listener)
+            Log.i(TAG, "HandwrittenClient input listener registered")
 
             // connect(width, height): daemon's two ints are buffer dims, not
             // FORMAT_*/MODE_* despite the constant naming.
@@ -121,12 +141,14 @@ class BigmeInkController : InkController {
                 cleanupClient(cls, c)
                 return false
             }
+            Log.i(TAG, "handwrittenservice connection succeeded: ${w}x$h")
 
             runCatching { cls.getMethod("updateLayout").invoke(c) }
             runCatching { cls.getMethod("updateRotation").invoke(c) }
 
             cls.getMethod("setInputEnabled", Boolean::class.javaPrimitiveType).invoke(c, true)
             cls.getMethod("setOverlayEnabled", Boolean::class.javaPrimitiveType).invoke(c, true)
+            Log.i(TAG, "XRZ overlay/input enabled")
             runCatching {
                 cls.getMethod("setBlendEnabled", Boolean::class.javaPrimitiveType).invoke(c, true)
             }
@@ -139,7 +161,7 @@ class BigmeInkController : InkController {
             clientClass = cls
             attachedView = view
             isActive = true
-            Log.i(TAG, "BigmeInkController attached — daemon engaged on $view (limit=$limit)")
+            Log.i(TAG, "controller attached successfully — daemon engaged on $view (limit=$limit)")
             true
         } catch (t: Throwable) {
             val cause = (t as? java.lang.reflect.InvocationTargetException)?.cause ?: t
@@ -159,9 +181,14 @@ class BigmeInkController : InkController {
     override fun setStrokeStyle(widthPx: Float, color: Int) {
         pendingWidth = widthPx
         pendingColor = color
+        legacyBridge?.setStrokeStyle(widthPx, color)
     }
 
     override fun setEnabled(enabled: Boolean) {
+        legacyBridge?.let {
+            it.setEnabled(enabled)
+            return
+        }
         val c = client ?: return
         val cls = clientClass ?: return
         try {
@@ -172,6 +199,7 @@ class BigmeInkController : InkController {
     }
 
     override fun mirrorOverlay(target: android.graphics.Bitmap): Boolean {
+        legacyBridge?.let { return it.mirrorOverlay(target) }
         val c = client ?: return false
         val cls = clientClass ?: return false
         val view = attachedView ?: return false
@@ -225,6 +253,10 @@ class BigmeInkController : InkController {
     }
 
     override fun syncOverlay(bitmap: android.graphics.Bitmap, region: Rect?, force: Boolean) {
+        legacyBridge?.let {
+            it.syncOverlay(bitmap, region, force)
+            return
+        }
         val c = client ?: return
         val cls = clientClass ?: return
         val view = attachedView ?: return
@@ -253,6 +285,10 @@ class BigmeInkController : InkController {
     }
 
     override fun clearRegion(region: android.graphics.Rect) {
+        legacyBridge?.let {
+            it.clearRegion(region)
+            return
+        }
         if (region.isEmpty) return
         val c = client ?: return
         val cls = clientClass ?: return
@@ -279,6 +315,7 @@ class BigmeInkController : InkController {
      *  state. Returns a multi-line string for on-screen display AND mirrors
      *  to logcat. */
     fun diagnostics(): String {
+        legacyBridge?.let { return it.diagnostics() }
         val c = client ?: return "not attached"
         val cls = clientClass ?: return "no clientClass"
         val view = attachedView ?: return "no attachedView"
@@ -337,6 +374,10 @@ class BigmeInkController : InkController {
      *  Single-shot only — earlier multi-fixture batches with GU16 caused a
      *  hard reboot on the HiBreak Plus, so this is intentionally minimal. */
     fun paintFixture(x: Int, y: Int) {
+        legacyBridge?.let {
+            it.paintFixture(x, y)
+            return
+        }
         val c = client ?: return
         val cls = clientClass ?: return
         try {
@@ -359,6 +400,12 @@ class BigmeInkController : InkController {
 
     override fun detach() {
         if (!isActive) return
+        legacyBridge?.let {
+            it.detach()
+            reset()
+            Log.i(TAG, "BigmeInkController detached")
+            return
+        }
         val c = client
         val cls = clientClass
         if (c != null && cls != null) {
@@ -374,6 +421,7 @@ class BigmeInkController : InkController {
         client = null
         clientClass = null
         attachedView = null
+        legacyBridge = null
         isActive = false
     }
 
@@ -667,6 +715,7 @@ class BigmeInkController : InkController {
         private const val TAG = "BigmeInkController"
         private const val HANDWRITTEN_CLIENT = "com.xrz.HandwrittenClient"
         private const val INPUT_LISTENER = "com.xrz.HandwrittenClient\$InputListener"
+        private const val LEGACY_HANDWRITTEN = "com.xrz.Handwritten"
 
         // Lazily-resolved Canvas.mBitmap accessor. Hidden API on AOSP, but
         // marked @UnsupportedAppUsage so it remains reachable when the host
@@ -710,8 +759,39 @@ class BigmeInkController : InkController {
         const val MODE_GC16 = 4
         const val MODE_GU16 = 132
 
-        fun isBigmeDevice(): Boolean =
-            Build.MANUFACTURER.equals("Bigme", ignoreCase = true) ||
-                Build.BRAND.equals("Bigme", ignoreCase = true)
+        fun isBigmeDevice(): Boolean = detectionReason() != null
+
+        internal fun detectionReason(): String? = detectionReason(
+            manufacturer = Build.MANUFACTURER,
+            brand = Build.BRAND,
+            handwrittenClientAvailable = isClassAvailable(HANDWRITTEN_CLIENT),
+            legacyHandwrittenAvailable = isClassAvailable(LEGACY_HANDWRITTEN),
+        )
+
+        internal fun detectionReason(
+            manufacturer: String,
+            brand: String,
+            handwrittenClientAvailable: Boolean,
+            legacyHandwrittenAvailable: Boolean = false,
+        ): String? = when {
+            manufacturer.equals("Bigme", ignoreCase = true) ->
+                "manufacturer match (Build.MANUFACTURER=$manufacturer)"
+            brand.equals("Bigme", ignoreCase = true) ->
+                "brand match (Build.BRAND=$brand)"
+            handwrittenClientAvailable ->
+                "XRZ HandwrittenClient API detected ($HANDWRITTEN_CLIENT)"
+            legacyHandwrittenAvailable ->
+                "legacy XRZ Handwritten API detected ($LEGACY_HANDWRITTEN)"
+            else -> null
+        }
+
+        private fun isClassAvailable(className: String): Boolean = runCatching {
+            Class.forName(
+                className,
+                false,
+                BigmeInkController::class.java.classLoader,
+            )
+            true
+        }.getOrDefault(false)
     }
 }

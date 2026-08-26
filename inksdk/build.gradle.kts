@@ -47,4 +47,7 @@ dependencies {
     // non-Onyx devices attach() throws and we fall back cleanly.
     api("com.onyx.android.sdk:onyxsdk-pen:1.5.2")
     api("com.onyx.android.sdk:onyxsdk-device:1.3.3")
+
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.robolectric:robolectric:4.12.2")
 }

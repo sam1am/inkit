@@ -55,6 +55,44 @@ class InkControllerFactoryTest {
     }
 
     @Test
+    fun xrzApiCapabilityMatchesGenericAlpsDevice() {
+        assertEquals(
+            "XRZ HandwrittenClient API detected (com.xrz.HandwrittenClient)",
+            BigmeInkController.detectionReason(
+                manufacturer = "alps",
+                brand = "alps",
+                handwrittenClientAvailable = true,
+            ),
+        )
+    }
+
+    @Test
+    fun legacyXrzApiCapabilityMatchesGenericAlpsDevice() {
+        assertEquals(
+            "legacy XRZ Handwritten API detected (com.xrz.Handwritten)",
+            BigmeInkController.detectionReason(
+                manufacturer = "alps",
+                brand = "alps",
+                handwrittenClientAvailable = false,
+                legacyHandwrittenAvailable = true,
+            ),
+        )
+    }
+
+    @Test
+    fun genericAlpsDeviceWithoutXrzApiDoesNotMatch() {
+        assertEquals(
+            null,
+            BigmeInkController.detectionReason(
+                manufacturer = "alps",
+                brand = "alps",
+                handwrittenClientAvailable = false,
+                legacyHandwrittenAvailable = false,
+            ),
+        )
+    }
+
+    @Test
     fun bigmeAttachOnNonBigmeDeviceFailsCleanly() {
         ReflectionHelpers.setStaticField(Build::class.java, "MANUFACTURER", "Generic")
         ReflectionHelpers.setStaticField(Build::class.java, "BRAND", "generic")
