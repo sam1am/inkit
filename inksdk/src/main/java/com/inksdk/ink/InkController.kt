@@ -44,6 +44,12 @@ interface InkController {
      *  independent compositors, so host commits coexist fine. Default false. */
     val ownsSurface: Boolean get() = false
 
+    /** True when the controller has already presented the in-progress stroke
+     *  directly and host SurfaceView commits should be batched until a short
+     *  pen-up idle window. This prevents a stale host compose from racing the
+     *  controller's next direct-to-panel stroke. */
+    val defersHostCommitAfterStroke: Boolean get() = false
+
     /** Attach the overlay to [view] with [limit] as the visible/allowed
      *  drawing rect (in view-local pixels). Returns true iff the overlay is
      *  now active. On false, the caller should use its MotionEvent fallback. */

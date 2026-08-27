@@ -19,6 +19,8 @@ import com.inksdk.ink.InkController
 import com.inksdk.ink.InkControllerFactory
 import com.inksdk.ink.InkDefaults
 import com.inksdk.ink.StrokeCallback
+import kotlin.math.ceil
+import kotlin.math.floor
 
 /**
  * Ink surface with vertical scroll, multi-canvas swipe, pen via daemon, finger
@@ -107,10 +109,30 @@ class InkSurfaceView @JvmOverloads constructor(
     // Daemon stroke buffer (view-local coords from the InputListener).
     private val strokeBuffer = mutableListOf<PointF>()
 
-    /** Snapshots of [docBitmap] captured just before each new stroke begins,
-     *  oldest first. Cap at [maxUndoLevels]; pushing past the cap recycles
-     *  and drops the oldest entry. */
-    private val undoStack: ArrayDeque<Bitmap> = ArrayDeque()
+    /** Legacy XRZ writes straight to the EPD. Batch the canonical host
+     *  Surface update until the user pauses so it cannot race the next stroke. */
+    private var deferredStrokeForceRefresh = false
+    private val deferredStrokeCommit = Runnable {
+        val forceRefresh = deferredStrokeForceRefresh
+        deferredStrokeForceRefresh = false
+        rebuildWindowFromDoc()
+        commitWindowToSurface()
+        windowBitmap?.let { ink.syncOverlay(it, force = forceRefresh) }
+        Log.i(TAG, "deferred host commit completed (force=$forceRefresh)")
+    }
+
+    /** Undo entries, oldest first. Existing controllers keep full-document
+     *  snapshots; legacy XRZ captures only the affected stroke bounds at UP. */
+    private data class UndoSnapshot(
+        val bitmap: Bitmap,
+        val left: Int,
+        val top: Int,
+        val documentWidth: Int,
+        val documentHeight: Int,
+        val replacesDocument: Boolean,
+    )
+
+    private val undoStack: ArrayDeque<UndoSnapshot> = ArrayDeque()
     private val maxUndoLevels = 10
     private var undoListener: (() -> Unit)? = null
     fun setUndoListener(l: (() -> Unit)?) { undoListener = l }
@@ -154,8 +176,14 @@ class InkSurfaceView @JvmOverloads constructor(
                 return
             }
             droppingStroke = false
+            if (ink.defersHostCommitAfterStroke) {
+                removeCallbacks(deferredStrokeCommit)
+            } else {
+                // Preserve the original full-document Undo behavior on Onyx
+                // and modern Bigme firmware.
+                pushUndoSnapshot()
+            }
             Log.i(TAG, "cb.begin ($x,$y)")
-            pushUndoSnapshot()
             strokeBuffer.clear()
             strokeBuffer.add(PointF(x, y))
         }
@@ -172,13 +200,19 @@ class InkSurfaceView @JvmOverloads constructor(
             strokeBuffer.add(PointF(x, y))
             val docDims = docBitmap?.let { "${it.width}x${it.height}" } ?: "null"
             Log.i(TAG, "cb.end buf=${strokeBuffer.size} doc=$docDims scrollY=$scrollY")
+            if (ink.defersHostCommitAfterStroke) pushStrokeUndoSnapshot()
             replayStrokeIntoDocument()
-            commitWindowToSurface()
-            // Re-prime the daemon overlay so its ION buffer matches the new
-            // document state. Eraser strokes need a forced refresh: the daemon
-            // painted white over the background pattern during the stroke and
-            // a SurfaceView commit alone won't cycle the EPD to clear it.
-            windowBitmap?.let { ink.syncOverlay(it, force = isEraser) }
+            if (ink.defersHostCommitAfterStroke) {
+                deferredStrokeForceRefresh = deferredStrokeForceRefresh || isEraser
+                removeCallbacks(deferredStrokeCommit)
+                postDelayed(deferredStrokeCommit, DEFERRED_STROKE_COMMIT_MS)
+            } else {
+                rebuildWindowFromDoc()
+                commitWindowToSurface()
+                // Re-prime the daemon overlay so its ION buffer matches the
+                // new document state. Eraser strokes need a forced refresh.
+                windowBitmap?.let { ink.syncOverlay(it, force = isEraser) }
+            }
             strokeBuffer.clear()
             dirtyListener?.invoke()
         }
@@ -210,6 +244,8 @@ class InkSurfaceView @JvmOverloads constructor(
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
         surfaceReady = false
+        removeCallbacks(deferredStrokeCommit)
+        deferredStrokeForceRefresh = false
         ink.detach()
         // docBitmap / windowBitmap are intentionally retained: they are off-
         // screen buffers, independent of the surface, and recycling them on
@@ -311,27 +347,84 @@ class InkSurfaceView @JvmOverloads constructor(
         dirtyListener?.invoke()
     }
 
-    /** Snapshot the current doc bitmap for a future undo. Called right before
-     *  each stroke modifies [docBitmap]. Drops the oldest entry when the cap
-     *  is reached. No-op if the doc bitmap isn't ready. */
-    private fun pushUndoSnapshot() {
+    /** Snapshot the full document for fallback/finger paths, which mutate the
+     *  bitmap while a stroke is in progress. */
+    private fun pushUndoSnapshot() = pushUndoSnapshot(null)
+
+    /** Snapshot only the pixels a completed daemon stroke is about to modify.
+     *  Native drawing has not touched [docBitmap] yet, so this remains an
+     *  exact per-stroke undo entry without a full-document copy on every DOWN. */
+    private fun pushStrokeUndoSnapshot() {
+        val doc = docBitmap ?: return
+        if (strokeBuffer.isEmpty()) return
+
+        val strokeRadius = ceil(
+            (if (isEraser) eraserWidth else strokeWidth) / 2f + 2f,
+        ).toInt()
+        var minX = strokeBuffer[0].x
+        var maxX = minX
+        var minY = strokeBuffer[0].y + scrollY
+        var maxY = minY
+        for (i in 1 until strokeBuffer.size) {
+            val point = strokeBuffer[i]
+            minX = minOf(minX, point.x)
+            maxX = maxOf(maxX, point.x)
+            val documentY = point.y + scrollY
+            minY = minOf(minY, documentY)
+            maxY = maxOf(maxY, documentY)
+        }
+
+        val bounds = Rect(
+            floor(minX).toInt() - strokeRadius,
+            floor(minY).toInt() - strokeRadius,
+            ceil(maxX).toInt() + strokeRadius + 1,
+            ceil(maxY).toInt() + strokeRadius + 1,
+        )
+        if (!bounds.intersect(0, 0, doc.width, doc.height)) return
+        pushUndoSnapshot(bounds)
+    }
+
+    /** Capture [region], or the full document when null, for a future undo. */
+    private fun pushUndoSnapshot(region: Rect?) {
         val doc = docBitmap ?: run {
             Log.i(TAG, "pushUndoSnapshot: no docBitmap, skipping")
             return
         }
-        // Mutable: this bitmap will become the next docBitmap on undo, and a
-        // Canvas(doc) won't construct against an immutable bitmap.
+        val replacesDocument = region == null
+        val bounds = region ?: Rect(0, 0, doc.width, doc.height)
+        if (bounds.isEmpty) return
         val snap = try {
-            doc.copy(Bitmap.Config.ARGB_8888, true)
+            if (replacesDocument) {
+                // Keep the original path for finger, fallback, Onyx, and
+                // modern Bigme input.
+                doc.copy(Bitmap.Config.ARGB_8888, true)
+            } else {
+                Bitmap.createBitmap(bounds.width(), bounds.height(), Bitmap.Config.ARGB_8888).also {
+                    Canvas(it).drawBitmap(doc, -bounds.left.toFloat(), -bounds.top.toFloat(), null)
+                }
+            }
         } catch (t: Throwable) {
             Log.w(TAG, "undo snapshot failed: ${t.message}")
             return
         }
-        undoStack.addLast(snap)
+        undoStack.addLast(
+            UndoSnapshot(
+                bitmap = snap,
+                left = bounds.left,
+                top = bounds.top,
+                documentWidth = doc.width,
+                documentHeight = doc.height,
+                replacesDocument = replacesDocument,
+            ),
+        )
         while (undoStack.size > maxUndoLevels) {
-            undoStack.removeFirst().recycle()
+            undoStack.removeFirst().bitmap.recycle()
         }
-        Log.i(TAG, "pushUndoSnapshot: captured ${snap.width}x${snap.height}, stack=${undoStack.size}")
+        Log.i(
+            TAG,
+            "pushUndoSnapshot: captured ${snap.width}x${snap.height} " +
+                "at (${bounds.left},${bounds.top}), stack=${undoStack.size}",
+        )
         undoListener?.invoke()
     }
 
@@ -340,7 +433,7 @@ class InkSurfaceView @JvmOverloads constructor(
      *  restored state is persisted to disk. */
     fun undo(): Boolean {
         Log.i(TAG, "undo: invoked, stack=${undoStack.size}, docId=${System.identityHashCode(docBitmap)}")
-        val snap = undoStack.removeLastOrNull() ?: run {
+        val snapshot = undoStack.removeLastOrNull() ?: run {
             Log.i(TAG, "undo: stack empty, no-op")
             return false
         }
@@ -348,26 +441,52 @@ class InkSurfaceView @JvmOverloads constructor(
         // If dimensions changed (surface resize) since this snapshot was taken,
         // discard it — restoring would corrupt the doc bitmap. Drop the rest of
         // the stack too: every entry below it predates the resize.
-        if (current != null && (snap.width != current.width || snap.height != current.height)) {
-            Log.i(TAG, "undo: dimensions mismatch (snap=${snap.width}x${snap.height} doc=${current.width}x${current.height}), aborting")
-            snap.recycle()
+        val dimensionsMismatch = current != null &&
+            (snapshot.documentWidth != current.width || snapshot.documentHeight != current.height)
+        if (dimensionsMismatch || (current == null && !snapshot.replacesDocument)) {
+            Log.i(
+                TAG,
+                "undo: dimensions mismatch " +
+                    "(snap=${snapshot.documentWidth}x${snapshot.documentHeight} " +
+                    "doc=${current?.width}x${current?.height}), aborting",
+            )
+            snapshot.bitmap.recycle()
             clearUndoStack()
             undoListener?.invoke()
             return false
         }
-        docBitmap?.recycle()
-        docBitmap = snap
+        val restoredDocument = if (snapshot.replacesDocument) {
+            current?.recycle()
+            snapshot.bitmap.also { docBitmap = it }
+        } else {
+            val document = checkNotNull(current)
+            val restorePaint = Paint().apply {
+                xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC)
+            }
+            Canvas(document).drawBitmap(
+                snapshot.bitmap,
+                snapshot.left.toFloat(),
+                snapshot.top.toFloat(),
+                restorePaint,
+            )
+            snapshot.bitmap.recycle()
+            document
+        }
         rebuildWindowFromDoc()
         commitWindowToSurface()
         windowBitmap?.let { ink.syncOverlay(it, force = true) }
-        Log.i(TAG, "undo: applied, newDocId=${System.identityHashCode(snap)}, stack=${undoStack.size}")
+        Log.i(
+            TAG,
+            "undo: restored at (${snapshot.left},${snapshot.top}) " +
+                "in docId=${System.identityHashCode(restoredDocument)}, stack=${undoStack.size}",
+        )
         dirtyListener?.invoke()
         undoListener?.invoke()
         return true
     }
 
     private fun clearUndoStack() {
-        for (b in undoStack) b.recycle()
+        for (snapshot in undoStack) snapshot.bitmap.recycle()
         undoStack.clear()
         undoListener?.invoke()
     }
@@ -533,7 +652,6 @@ class InkSurfaceView @JvmOverloads constructor(
             val b = strokeBuffer[i]
             canvas.drawLine(a.x, a.y + scrollY, b.x, b.y + scrollY, paint)
         }
-        rebuildWindowFromDoc()
     }
 
     private fun ensureBitmaps() {
@@ -677,5 +795,8 @@ class InkSurfaceView @JvmOverloads constructor(
     fun isOverlayActive(): Boolean = ink.isActive
     fun setOverlayEnabled(enabled: Boolean) = ink.setEnabled(enabled)
 
-    companion object { private const val TAG = "InkSurfaceView" }
+    companion object {
+        private const val TAG = "InkSurfaceView"
+        private const val DEFERRED_STROKE_COMMIT_MS = 250L
+    }
 }

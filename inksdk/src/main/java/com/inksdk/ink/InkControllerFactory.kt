@@ -1,12 +1,12 @@
 package com.inksdk.ink
 
-import android.os.Build
+import android.util.Log
 
 /**
  * Picks the best [InkController] for this device.
  *
- *  1. Bigme — `Build.MANUFACTURER == "Bigme"` → [BigmeInkController]
- *     (com.xrz.HandwrittenClient daemon path).
+ *  1. Bigme or XRZ-compatible firmware → [BigmeInkController]
+ *     (`com.xrz.HandwrittenClient` daemon path).
  *  2. Otherwise → [OnyxInkController], which fails cleanly on non-Onyx devices.
  *
  * The decision is finalised inside [InkController.attach]: each candidate
@@ -15,14 +15,23 @@ import android.os.Build
  */
 object InkControllerFactory {
 
-    fun create(): InkController =
-        if (BigmeInkController.isBigmeDevice()) BigmeInkController()
-        else OnyxInkController()
+    fun create(): InkController {
+        val bigmeReason = BigmeInkController.detectionReason()
+        return if (bigmeReason != null) {
+            Log.i(TAG, "Bigme/XRZ backend selected: $bigmeReason")
+            BigmeInkController().also {
+                Log.i(TAG, "BigmeInkController instantiated")
+            }
+        } else {
+            Log.i(TAG, "Bigme/XRZ backend unavailable; trying Onyx controller")
+            OnyxInkController()
+        }
+    }
 
     fun createNoop(): InkController = NoopInkController
 
-    /** True iff the current device is identified as a Bigme device. */
-    fun isBigmeDevice(): Boolean =
-        Build.MANUFACTURER.equals("Bigme", ignoreCase = true) ||
-            Build.BRAND.equals("Bigme", ignoreCase = true)
+    /** True iff this is a Bigme device or exposes the compatible XRZ API. */
+    fun isBigmeDevice(): Boolean = BigmeInkController.isBigmeDevice()
+
+    private const val TAG = "InkControllerFactory"
 }
